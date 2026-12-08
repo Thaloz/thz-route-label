@@ -1,0 +1,61 @@
+name: Thaloz Box route label
+description: >-
+  Picks the runs-on label for a job on a Thaloz Box route: the route's own label, or a CI
+  vendor's label from the route when Box's label leaves jobs waiting. The job needs
+  `permissions: id-token: write`.
+inputs:
+  route:
+    description: The route's name.
+    required: true
+  size:
+    description: small, default, large or xlarge.
+    default: default
+  api:
+    description: The Thaloz Box API.
+    default: https://api.thz.sh
+  fallback:
+    description: The label to use when Box cannot answer. Empty fails the step instead.
+    default: ""
+outputs:
+  label:
+    description: The runs-on label to use.
+    value: ${{ steps.pick.outputs.label }}
+  pool:
+    description: The route's pool that offers it.
+    value: ${{ steps.pick.outputs.pool }}
+runs:
+  using: composite
+  steps:
+    - id: pick
+      shell: bash
+      env:
+        ROUTE: ${{ inputs.route }}
+        SIZE: ${{ inputs.size }}
+        API: ${{ inputs.api }}
+        FALLBACK: ${{ inputs.fallback }}
+      run: |
+        set -euo pipefail
+        fail() {
+          if [ -n "$FALLBACK" ]; then
+            echo "::warning::$1; using $FALLBACK"
+            printf 'label=%s\npool=\n' "$FALLBACK" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "::error::$1"
+          exit 1
+        }
+        [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || fail "the job needs permissions: id-token: write"
+        token=$(curl -fsS --max-time 20 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+          "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$(jq -rn --arg a "$API" '$a|@uri')" | jq -r .value) \
+          || fail "GitHub gave no OIDC token"
+        body=$(jq -cn --arg route "$ROUTE" --arg size "$SIZE" '{route: $route, size: $size}')
+        reply=$(mktemp)
+        status=$(curl -sS --max-time 30 --retry 2 --retry-all-errors -o "$reply" -w '%{http_code}' \
+          -H "Authorization: Bearer $token" -H 'content-type: application/json' \
+          --data "$body" "$API/v1/ci/github/pick") || fail "Thaloz Box did not answer"
+        [ "$status" = 200 ] || fail "Thaloz Box answered $status: $(jq -r '.error.message // empty' "$reply")"
+        label=$(jq -r .label "$reply")
+        pool=$(jq -r .pool "$reply")
+        printf 'label=%s\npool=%s\n' "$label" "$pool" >>"$GITHUB_OUTPUT"
+        echo "runs-on: $label (pool $pool)"
+        jq -r '.skipped[] | "skipped \(.pool) \(.label // "-"): \(.reason)"' "$reply"
